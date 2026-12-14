@@ -6,6 +6,7 @@ val sparkVersion = "3.5.0"
 
 val sparkJavaOptions = Seq(
   "-Xmx4g",
+  "-Dfile.encoding=UTF-8",
   "--add-opens=java.base/java.lang=ALL-UNNAMED",
   "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
   "--add-opens=java.base/java.io=ALL-UNNAMED",

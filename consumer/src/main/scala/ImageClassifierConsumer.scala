@@ -19,27 +19,49 @@ import ai.onnxruntime.{OnnxTensor, OrtEnvironment, OrtSession}
 import com.typesafe.config.ConfigFactory
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, current_timestamp, regexp_extract, size, udf}
+import org.apache.spark.sql.functions.{avg, col, count, current_timestamp, regexp_extract, size, udf, window}
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.streaming.StreamingQueryListener._
 import org.apache.spark.sql.types._
 
 // Résultat renvoyé par l'UDF de prédiction (devient une colonne struct dans Spark)
-//   infer_ms = durée de l'inférence ONNX seule (hors décodage et hors écriture)
-case class Prediction(predicted_label: String, probability: Float, infer_ms: Long)
+//   infer_ms      = durée de l'inférence ONNX seule (hors décodage et hors écriture)
+//   model_version = numéro du modèle qui a fait la prédiction (1, 2, 3... à chaque rechargement)
+case class Prediction(predicted_label: String, probability: Float, infer_ms: Long, model_version: Int)
 
 // ----------------------------------------------------------------------
-// Chargement du modèle ONNX une seule fois (et pas à chaque image)
+// Modèle ONNX : chargé une seule fois, puis RECHARGÉ À CHAUD quand le
+// service ML exporte une nouvelle version (date de modification du fichier).
+//   - get()             : appelé par l'UDF, pour chaque image
+//   - reloadIfChanged() : appelé par le driver au début de chaque micro-batch,
+//                         donc jamais pendant qu'une inférence tourne
+//   (en local[*], driver et exécuteurs sont dans la même JVM)
 // ----------------------------------------------------------------------
 object OnnxModel {
   private var session: OrtSession = _
+  private var loadedModified = 0L   // date de modification du fichier chargé
+  private var version = 0
 
-  def get(modelPath: String): OrtSession = synchronized {
-    if (session == null) {
-      println(s"Chargement du modèle ONNX : $modelPath")
-      session = OrtEnvironment.getEnvironment.createSession(modelPath, new OrtSession.SessionOptions())
+  def reloadIfChanged(modelPath: String): Unit = synchronized {
+    val modified = new File(modelPath).lastModified()   // 0 si le fichier n'existe pas
+    if (modified != 0L && modified != loadedModified) {
+      try {
+        val newSession = OrtEnvironment.getEnvironment.createSession(modelPath, new OrtSession.SessionOptions())
+        if (session != null) session.close()             // libère l'ancien modèle
+        session = newSession
+        loadedModified = modified
+        version += 1
+        println(s"[modèle] version $version chargée : $modelPath")
+      } catch {
+        // fichier en cours d'écriture ou illisible : on garde l'ancien modèle
+        case e: Exception => println(s"[modèle] rechargement impossible, on garde la version $version : ${e.getMessage}")
+      }
     }
-    session
+  }
+
+  def get(modelPath: String): (OrtSession, Int) = synchronized {
+    if (session == null) reloadIfChanged(modelPath)
+    (session, version)
   }
 }
 
@@ -190,7 +212,7 @@ object ImageClassifierConsumer {
   //   infer_ms          : durée de session.run (hors chargement du modèle)
   // --------------------------------------------------------------------
   def predict(features: Seq[Float], modelPath: String): Prediction = {
-    val session = OnnxModel.get(modelPath)
+    val (session, version) = OnnxModel.get(modelPath)
     val tensor  = OnnxTensor.createTensor(OrtEnvironment.getEnvironment, Array(features.toArray))
 
     try {
@@ -200,7 +222,7 @@ object ImageClassifierConsumer {
         val labels = result.get(0).getValue.asInstanceOf[Array[String]]
         val probas = result.get(1).getValue.asInstanceOf[Array[Array[Float]]]
         val inferMs = (System.nanoTime() - t0) / 1000000
-        Prediction(labels(0), probas(0).max, inferMs) // probabilité de la classe prédite
+        Prediction(labels(0), probas(0).max, inferMs, version) // probabilité de la classe prédite
       } finally result.close()
     } finally tensor.close()
   }
@@ -220,12 +242,18 @@ object ImageClassifierConsumer {
     val checkpointDir      = config.getString(s"consumer.$mode.checkpoint.dir")
     val perfCsv            = config.getString("consumer.perf.csv")
     val blockSize          = config.getInt("consumer.perf.bloc")           // 1 ou 100 images par bloc
+    val modelPath          = config.getString("consumer.predict.model.path")
+    val feedbackDir        = config.getString("consumer.predict.feedback.dir") // = consumer.train.output.dir
 
     val tracker = new BlockTracker(perfCsv, blockSize)
 
     val spark = SparkSession.builder()
       .appName("ImageClassifierConsumer")
       .master(master)
+      // nb de partitions après un shuffle (groupBy des stats par fenêtre).
+      // Défaut = 200 : beaucoup trop pour quelques lignes -> 200 tâches et 200 "state stores"
+      // par micro-batch. 4 suffit en local. (Figé dans le checkpoint d'une requête avec état.)
+      .config("spark.sql.shuffle.partitions", "4")
       .getOrCreate()
 
     spark.sparkContext.setLogLevel("WARN")
@@ -283,8 +311,6 @@ object ImageClassifierConsumer {
 
       } else {
         // Phase 2 (6-7) : inférence avec le modèle ONNX
-        val modelPath = config.getString("consumer.predict.model.path")
-
         // asNondeterministic : empêche Spark d'appeler l'UDF une fois par champ extrait
         val predictUDF = udf((features: Seq[Float]) => predict(features, modelPath))
           .asNondeterministic()
@@ -297,28 +323,53 @@ object ImageClassifierConsumer {
             col("prediction.predicted_label"),
             col("prediction.probability"),
             col("prediction.infer_ms"),
+            col("prediction.model_version"),
             col("production_time"),
             // heure de récupération = début du micro-batch qui a pris l'image
-            current_timestamp().as("recup_time")
+            current_timestamp().as("recup_time"),
+            // gardées pour l'apprentissage continu (pas écrites dans les prédictions)
+            col("features")
           )
           .withColumn("correct", col("true_label") === col("predicted_label"))
       }
+
+    // schéma des prédictions telles qu'écrites dans output/predictions (sans les features)
+    val predictionsSchema = result.drop("features").schema
 
     // ----------------------------------------------------------
     // 8. Écriture : pour chaque micro-batch, on ajoute les lignes en Parquet,
     //    on note l'heure d'écriture et on affiche le tableau
     // ----------------------------------------------------------
     def writeBatch(batchDF: DataFrame, batchId: Long): Unit = {
+      // nouveau modèle exporté par le service ML ? -> rechargé AVANT le calcul du batch
+      if (mode == "predict") OnnxModel.reloadIfChanged(modelPath)
+
       batchDF.persist() // évite de recalculer les UDF (écriture + affichage)
 
+      // en predict, les features ne vont pas dans les prédictions (trop lourdes)
+      val toWrite = if (mode == "predict") batchDF.drop("features") else batchDF
+
       val tWrite = System.nanoTime()
-      batchDF.write
+      // coalesce(1) : 1 seul fichier Parquet par micro-batch au lieu d'un par partition
+      // (moins de petits fichiers). Pas de shuffle, contrairement à repartition(1).
+      toWrite.coalesce(1).write
         .mode("append")
         .parquet(outputDir)
       val writeDurMs = (System.nanoTime() - tWrite) / 1000000
 
       // heure d'écriture = moment où le batch vient d'être écrit dans output/
       val writeMs = System.currentTimeMillis()
+
+      // Apprentissage continu : features + vrai label de chaque image prédite
+      // ajoutés aux données d'entraînement (même format que le mode train).
+      // Le service ML (train.py --loop) réentraîne dessus et exporte un nouveau modèle.
+      if (mode == "predict") {
+        batchDF
+          .select(col("image_path"), col("true_label").as("label"), col("features"))
+          .coalesce(1).write
+          .mode("append")
+          .parquet(feedbackDir)
+      }
 
       if (mode == "train") {
         println(s"Batch $batchId : ${batchDF.count()} image(s) écrite(s) dans $outputDir")
@@ -332,6 +383,7 @@ object ImageClassifierConsumer {
             col("predicted_label"),
             col("probability"),
             col("infer_ms"),
+            col("model_version"),
             col("correct")
           )
           .show(maxFilesPerTrigger, truncate = false)
@@ -365,12 +417,16 @@ object ImageClassifierConsumer {
       override def onQueryStarted(e: QueryStartedEvent): Unit = {}
       override def onQueryTerminated(e: QueryTerminatedEvent): Unit = {}
       override def onQueryProgress(e: QueryProgressEvent): Unit = {
-        if (e.progress.numInputRows == 0) tracker.flushRemaining()
-        else println(s"[progress] batch ${e.progress.batchId} : ${e.progress.numInputRows} ligne(s) | durées ms ${e.progress.durationMs}")
+        // on ne suit que la requête principale (la requête "stats" a son propre affichage)
+        if (e.progress.name == "predictions") {
+          if (e.progress.numInputRows == 0) tracker.flushRemaining()
+          else println(s"[progress] batch ${e.progress.batchId} : ${e.progress.numInputRows} ligne(s) | durées ms ${e.progress.durationMs}")
+        }
       }
     })
 
     val query = result.writeStream
+      .queryName("predictions")
       .foreachBatch(writeBatch _)
       .option("checkpointLocation", checkpointDir)
       .start()
@@ -381,6 +437,69 @@ object ImageClassifierConsumer {
     println(s"Temps par image : $perfCsv | médiane par bloc de $blockSize image(s)")
     println(s"Checkpoint: $checkpointDir")
 
-    query.awaitTermination()
+    // ----------------------------------------------------------
+    // 9. Statistiques par fenêtre de temps (window + watermark)
+    //    2e requête streaming : elle relit les prédictions écrites dans
+    //    output/predictions (pas de 2e inférence) et compte, par fenêtre
+    //    de 30 s et par classe prédite : nb d'images, accuracy, proba moyenne.
+    //
+    //    - window    : regroupe les images selon leur heure de production
+    //    - watermark : indique à Spark jusqu'à quand attendre les images en retard.
+    //                  Sans lui, Spark garderait TOUTES les fenêtres en mémoire.
+    //                  En mode "append", une fenêtre n'est écrite qu'une fois
+    //                  fermée (heure max vue > fin de fenêtre + watermark).
+    //    Le watermark est posé sur le DataFrame STREAMING, avant writeStream :
+    //    dans foreachBatch le DataFrame est statique, il n'y servirait à rien.
+    // ----------------------------------------------------------
+    if (mode == "predict") {
+      val statsDir        = config.getString("consumer.stats.output.dir")
+      val statsCheckpoint = config.getString("consumer.stats.checkpoint.dir")
+      val windowDuration  = config.getString("consumer.stats.window")
+      val watermarkDelay  = config.getString("consumer.stats.watermark")
+
+      new java.io.File(outputDir).mkdirs() // la source doit exister au démarrage
+
+      val windowStats = spark.readStream
+        .schema(predictionsSchema)         // même schéma que ce qu'on écrit
+        .parquet(outputDir)
+        .withWatermark("production_time", watermarkDelay)
+        .groupBy(
+          window(col("production_time"), windowDuration),
+          col("predicted_label")
+        )
+        .agg(
+          count("*").as("nb_images"),
+          avg(col("correct").cast("double")).as("accuracy"),
+          avg(col("probability")).as("proba_moyenne")
+        )
+        .select(
+          col("window.start").as("debut_fenetre"),
+          col("window.end").as("fin_fenetre"),
+          col("predicted_label"),
+          col("nb_images"),
+          col("accuracy"),
+          col("proba_moyenne")
+        )
+
+      def writeStats(statsDF: DataFrame, batchId: Long): Unit = {
+        if (!statsDF.isEmpty) {
+          println(s"--- Fenêtres fermées (stats batch $batchId) ---")
+          statsDF.orderBy("debut_fenetre", "predicted_label").show(truncate = false)
+          statsDF.coalesce(1).write.mode("append").parquet(statsDir)
+        }
+      }
+
+      windowStats.writeStream
+        .queryName("stats")
+        .outputMode("append")              // 1 ligne par fenêtre, écrite une seule fois
+        .foreachBatch(writeStats _)
+        .option("checkpointLocation", statsCheckpoint)
+        .start()
+
+      println(s"Stats : fenêtres de $windowDuration, watermark $watermarkDelay -> $statsDir")
+    }
+
+    // attend que l'une des requêtes s'arrête (Ctrl+C pour tout arrêter)
+    spark.streams.awaitAnyTermination()
   }
 }

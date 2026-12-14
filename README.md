@@ -163,6 +163,5 @@ Ouvrir le navigateur sur `http://localhost:8501` pour voir les prédictions en t
 
 ## 👤 Auteurs
 - AKOUE Eliette
-- ANTOGNELLI PAULINE
 - MEZOUAR ALia
 - SALEMKOUR Tinhinane
