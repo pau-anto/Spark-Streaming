@@ -34,14 +34,19 @@ MAX_FILES = os.environ.get("MAX_FILES_PER_TRIGGER", "5")
 CLEAN = os.environ.get("CLEAN_SOURCE", "off")
 TAG = f"-m{MAX_FILES}" + ("-cd" if CLEAN == "delete" else "")
 
+
+
 # (batch.size, interval.ms, parallelism) ; flux nominal = batch / (interval / 1000) img/s
 RUNS = [
-    (5, 2000, 4),    # 2.5 img/s : sature le Consumer avec max.files.per.trigger = 5
-    (5, 1000, 4),    # 5 img/s
-    (10, 1000, 4),   # 10 img/s
+    #(1, 500, 4),     # 2 img/s   : une image par batch -> coût unitaire (scénario 2)
+    #(20, 2000, 4),   # 10 img/s  : test 2 de la slide 11
+    #(50, 2000, 4),   # 25 img/s  : test 3
+    #(5, 500, 4),     # 10 img/s  : test 4 (même débit que test 2, autre découpage)
+    #(50, 500, 4),    # 100 img/s : test 5, charge maximale
+    (5, 1000, 4),    #5 img/s : débit intermédiaire
 ]
 
-N = sum(1 for p in TEST_DIR.rglob("*") if p.suffix.lower() in {".jpg", ".jpeg"})
+N = sum(1 for p in TEST_DIR.rglob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
 ATTENDU = N - MARGE_ILLISIBLES
 SBT = shutil.which("sbt") or "sbt"       # sbt.cmd sous Windows
 

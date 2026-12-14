@@ -273,7 +273,7 @@ object ImageClassifierConsumer {
       .format("binaryFile")
       .schema(binarySchema)
       .option("maxFilesPerTrigger", maxFilesPerTrigger)
-      .option("pathGlobFilter", "*.{jpg,jpeg,JPG,JPEG}")
+      .option("pathGlobFilter", "*.{jpg,jpeg,png,JPG,JPEG,PNG}")
       // variable d'environnement CLEAN_SOURCE : "off" (défaut) ou "delete" (supprime chaque image traitée)
       .option("cleanSource", sys.env.getOrElse("CLEAN_SOURCE", "off"))
       .load(inputDir)
