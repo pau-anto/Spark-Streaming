@@ -294,6 +294,7 @@ object ImageProducer {
     path.toLowerCase
 
   lowerPath.endsWith(".jpg") ||
-  lowerPath.endsWith(".jpeg")
+  lowerPath.endsWith(".jpeg") ||
+  lowerPath.endsWith(".png")
 }
 }
