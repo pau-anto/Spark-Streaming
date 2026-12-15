@@ -24,7 +24,6 @@ ROOT = Path(__file__).resolve().parent.parent
 PRED_DIR = ROOT / "output" / "predictions"
 DEST_DIR = ROOT / "dest"            # dossier surveillé par le Consumer
 SOLO = "solo__"                     # préfixe des images envoyées depuis Streamlit
-REF_SOLO_MS = 190                   # médiane mesurée le 14/12 (sweep, batch.size = 1)
 REFRESH_S = 2                       # rafraîchissement du tableau de bord (s)
 BLOC = 100                          # médiane du temps total par bloc de 100 images
 TRAIN_DIR = ROOT / "output" / "train"
@@ -399,7 +398,7 @@ def bas_de_page():
 #    Streamlit joue le rôle du Producer pour UNE image : il l'écrit dans
 #    dest/ (fichier .tmp puis renommage, comme le Producer). C'est le Consumer
 #    qui la détecte, la prédit et écrit sa ligne dans perf.csv : Streamlit
-#    ne fait que lire le résultat. On retrouve ainsi les ~190 ms mesurées.
+#    ne fait que lire le résultat.
 #    Le vrai label choisi est mis dans le nom du fichier, comme pour le
 #    Producer (solo__lys_<horodatage>.jpg) : le Consumer le lit au même endroit.
 # ----------------------------------------------------------------------
@@ -472,7 +471,6 @@ def tester_une_image():
 
     tests = st.session_state.tests_solo
     if not tests:
-        st.caption(f"Référence : {REF_SOLO_MS} ms par image seule (médiane mesurée le 14/12).")
         return
 
     r = tests[-1]
@@ -493,14 +491,13 @@ def tester_une_image():
                   f"confiance {confiance} · {verdict}")
             + kpi("Détection", f"{r['Détection (ms)']}", "ms, dépôt → récupération par Spark")
             + kpi("Traitement", f"{r['Traitement (ms)']}", "ms, features + ONNX + écriture")
-            + kpi("Total", f"{r['Total (ms)']}", f"ms · référence {REF_SOLO_MS} ms", "accent")
+            + kpi("Total", f"{r['Total (ms)']}", "ms, détection + traitement", "accent")
             + "</div>",
             unsafe_allow_html=True,
         )
         if len(tests) >= 2:
             totaux = pd.Series([t["Total (ms)"] for t in tests])
-            st.markdown(f"**{len(tests)} images testées : médiane {totaux.median():.0f} ms** "
-                        f"(référence {REF_SOLO_MS} ms)")
+            st.markdown(f"**{len(tests)} images testées : médiane {totaux.median():.0f} ms**")
     if len(tests) >= 2:
         with st.expander("Toutes les images testées"):
             st.dataframe(
