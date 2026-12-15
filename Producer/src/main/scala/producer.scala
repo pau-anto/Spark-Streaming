@@ -25,7 +25,7 @@ object ImageProducer {
     // ----------------------------------------------------------
     // Configuration (producer/src/main/resources/application.conf)
     // Chaque reglage peut etre surcharge par variable d'environnement
-    // (BATCH_SIZE, INTERVAL_MS, PARALLELISM, RUN_ID) : voir sweep.py
+    // (BATCH_SIZE, INTERVAL_MS, RUN_ID) : voir sweep.py
     // ----------------------------------------------------------
 
     val config = ConfigFactory.load()
@@ -47,9 +47,6 @@ object ImageProducer {
     val intervalMs =
       config.getLong("producer.interval.ms")
 
-    // Nombre de copies simultanees (partitions + threads Spark)
-    val parallelism =
-      config.getInt("producer.parallelism")
 
     // Identifiant du test : prefixe des noms de fichiers dans dest/
     val runId =
@@ -62,7 +59,6 @@ object ImageProducer {
       config.getBoolean("producer.overwrite")
 
     require(batchSize > 0, "producer.batch.size doit etre > 0")
-    require(parallelism > 0, "producer.parallelism doit etre > 0")
     require(
       !runId.contains("__"),
       "producer.run.id ne doit pas contenir '__' (separateur lu par le Consumer)"
@@ -75,7 +71,7 @@ object ImageProducer {
     val spark =
       SparkSession.builder()
         .appName("Image Producer")
-        .master(s"local[$parallelism]") // p=1 : copie vraiment sequentielle
+        .master("local[1]") // un seul thread : les images sont copiees une par une
         .config("spark.ui.enabled", "false")
         .getOrCreate()
 
@@ -86,7 +82,7 @@ object ImageProducer {
 
     log(
       s"Producer demarre | run=$runId | batch=$batchSize | " +
-      s"interval=${intervalMs} ms | parallelisme=$parallelism"
+      s"interval=${intervalMs} ms"
     )
 
     // ----------------------------------------------------------
@@ -116,9 +112,10 @@ object ImageProducer {
     val batches =
       files.toSeq.grouped(batchSize).toSeq
 
-    // Compteurs (accumulateurs : fiables car mis a jour dans une action)
-    val copiedCount = sc.longAccumulator("copied")
-    val failedCount = sc.longAccumulator("failed")
+    // Compteurs
+    var copiedCount = 0L
+    var failedCount = 0L
+    val conf = new Configuration()
 
     val runStart = System.nanoTime()
 
@@ -134,105 +131,92 @@ object ImageProducer {
         s"Debut batch ${batchIndex + 1}/${batches.length} - ${batch.size} image(s)"
       )
 
-      // RDD du batch, reparti sur `parallelism` partitions
-      val batchRDD =
-        sc.parallelize(batch, parallelism)
-
       // --------------------------------------------------------
-      // Copie en parallele
+      // Copie des images du batch, une par une
       // --------------------------------------------------------
+      batch.foreach { file =>
 
-      batchRDD.foreachPartition { partition =>
+        val sourcePath = new Path(file)
 
-        val conf =
-          new Configuration()
+        val fileName = sourcePath.getName
 
-        partition.foreach { file =>
+        val className = sourcePath.getParent.getName
 
-          val sourcePath = new Path(file)
+        // run__classe_fichier.jpg : le Consumer retire le prefixe "run__"
+        val destName = s"${runId}__${className}_$fileName"
 
-          val fileName = sourcePath.getName
+        val destinationPath = new Path(s"$destinationDir/$destName")
 
-          val className = sourcePath.getParent.getName
+        // Fichier cache : ignore par Spark tant que la copie n'est pas finie
+        val tmpPath = new Path(s"$destinationDir/.$destName.tmp")
 
-          // run__classe_fichier.jpg : le Consumer retire le prefixe "run__"
-          val destName = s"${runId}__${className}_$fileName"
+        // ----------------------------------------------------
+        // Copie d'un fichier : .tmp puis rename (atomique)
+        // ----------------------------------------------------
 
-          val destinationPath = new Path(s"$destinationDir/$destName")
+        try {
 
-          // Fichier cache : ignore par Spark tant que la copie n'est pas finie
-          val tmpPath = new Path(s"$destinationDir/.$destName.tmp")
+          log(s"Copie de $fileName...")
 
-          // ----------------------------------------------------
-          // Copie d'un fichier : .tmp puis rename (atomique)
-          // Pas de FileSystem.close() : l'instance est partagee
-          // par tous les threads de la JVM.
-          // ----------------------------------------------------
+          val startTime =
+            System.nanoTime()
 
-          try {
+          val sourceFS =
+            sourcePath.getFileSystem(conf)
 
-            log(s"Copie de $fileName...")
+          val destinationFS =
+            destinationPath.getFileSystem(conf)
 
-            val startTime =
-              System.nanoTime()
+          // La source n'est supprimee qu'apres le rename reussi
+          val copied =
+            FileUtil.copy(
+              sourceFS,
+              sourcePath,
+              destinationFS,
+              tmpPath,
+              false,
+              overwrite,
+              conf
+            )
 
-            val sourceFS =
-              sourcePath.getFileSystem(conf)
+          val published =
+            copied && destinationFS.rename(tmpPath, destinationPath)
 
-            val destinationFS =
-              destinationPath.getFileSystem(conf)
-
-            // La source n'est supprimee qu'apres le rename reussi
-            val copied =
-              FileUtil.copy(
-                sourceFS,
-                sourcePath,
-                destinationFS,
-                tmpPath,
-                false,
-                overwrite,
-                conf
-              )
-
-            val published =
-              copied && destinationFS.rename(tmpPath, destinationPath)
-
-            if (!published) {
-              destinationFS.delete(tmpPath, false)
-            } else if (deleteSource) {
-              sourceFS.delete(sourcePath, false)
-            }
-
-            val durationMs =
-              (System.nanoTime() - startTime) / 1000000
-
-            if (published) {
-
-              copiedCount.add(1)
-
-              log(
-                s"SUCCES : $fileName | ${durationMs} ms"
-              )
-
-            } else {
-
-              failedCount.add(1)
-
-              log(
-                s"ECHEC : $fileName | ${durationMs} ms"
-              )
-            }
-
-          } catch {
-
-            case e: Exception =>
-
-              failedCount.add(1)
-
-              log(
-                s"ERREUR : $fileName | ${e.getClass.getSimpleName} | ${e.getMessage}"
-              )
+          if (!published) {
+            destinationFS.delete(tmpPath, false)
+          } else if (deleteSource) {
+            sourceFS.delete(sourcePath, false)
           }
+
+          val durationMs =
+            (System.nanoTime() - startTime) / 1000000
+
+          if (published) {
+
+            copiedCount += 1
+
+            log(
+              s"SUCCES : $fileName | ${durationMs} ms"
+            )
+
+          } else {
+
+            failedCount += 1
+
+            log(
+              s"ECHEC : $fileName | ${durationMs} ms"
+            )
+          }
+
+        } catch {
+
+          case e: Exception =>
+
+            failedCount += 1
+
+            log(
+              s"ERREUR : $fileName | ${e.getClass.getSimpleName} | ${e.getMessage}"
+            )
         }
       }
 
@@ -276,8 +260,8 @@ object ImageProducer {
       (System.nanoTime() - runStart) / 1e9
 
     log(
-      s"Run $runId : ${copiedCount.value} copiee(s), " +
-      s"${failedCount.value} echec(s) en ${"%.1f".format(totalSeconds)} s"
+      s"Run $runId : $copiedCount copiee(s), " +
+      s"$failedCount echec(s) en ${"%.1f".format(totalSeconds)} s"
     )
 
     log("Toutes les images ont ete traitees")

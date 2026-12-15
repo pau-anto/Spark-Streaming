@@ -1,9 +1,9 @@
 # ======================================================================
 # BALAYAGE DES CONFIGURATIONS (Producer) POUR UN RÉGLAGE DONNÉ DU CONSUMER
-#   Pour chaque run (batch.size, interval.ms, parallelism) :
+#   Pour chaque run (batch.size, interval.ms) :
 #     1. lance le Producer avec cette config (variables d'environnement)
 #     2. attend que le Consumer ait écrit toutes les images du run
-#     3. supprime les fichiers du run dans dest/ (chaque run repart d'un dossier léger)
+#   (dest/ n'est pas vidé entre les runs : voir la fin de main())
 #
 #   Prérequis :
 #     - le Consumer (mode predict) tourne DÉJÀ dans un autre terminal
@@ -36,15 +36,18 @@ TAG = f"-m{MAX_FILES}" + ("-cd" if CLEAN == "delete" else "")
 
 
 
-# (batch.size, interval.ms, parallelism) ; flux nominal = batch / (interval / 1000) img/s
+# (batch.size, interval.ms) ; flux nominal = batch / (interval / 1000) img/s
 RUNS = [
-    #(1, 500, 4),     # 2 img/s   : une image par batch -> coût unitaire (scénario 2)
-    #(20, 2000, 4),   # 10 img/s  : test 2 de la slide 11
-    #(50, 2000, 4),   # 25 img/s  : test 3
-    #(5, 500, 4),     # 10 img/s  : test 4 (même débit que test 2, autre découpage)
-    #(50, 500, 4),    # 100 img/s : test 5, charge maximale
-    (5, 1000, 4),    #5 img/s : débit intermédiaire
+    (2, 1000),    # 2 img/s   : sous le plafond Windows (~2,3 img/s)
+    (5, 2000),    # 2,5 img/s : config de base, juste au plafond
+    (5, 1000),    # 5 img/s
+    (5, 500),     # 10 img/s
+    (50, 500),    # 100 img/s : charge maximale
+    (50, 1000),   # 50 img/s  : paquets de 50 images toutes les secondes
+    (75, 1000),   # 75 img/s  : paquets de 75 images toutes les secondes
 ]
+# Coût d'une image seule : mesuré avec « Tester une image » dans Streamlit
+# (une image à la fois, sans file d'attente), plutôt qu'avec un run de 407 images.
 
 N = sum(1 for p in TEST_DIR.rglob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
 ATTENDU = N - MARGE_ILLISIBLES
@@ -76,13 +79,13 @@ def main() -> None:
         raise SystemExit(f"Aucune image .jpg trouvée dans {TEST_DIR}")
 
     runs = RUNS[: int(sys.argv[1])] if len(sys.argv) > 1 else RUNS
-    total_min = sum(N / (b / (ms / 1000)) for b, ms, _ in runs) / 60
+    total_min = sum(N / (b / (ms / 1000)) for b, ms in runs) / 60
     print(f"Réglages Consumer supposés : max.files.per.trigger={MAX_FILES}, cleanSource={CLEAN}")
     print(f"(vérifie qu'ils sont identiques dans le terminal du Consumer)")
     print(f"{N} image(s) de test, {len(runs)} run(s), durée minimale estimée ~{total_min:.0f} min")
 
-    for b, ms, p in runs:
-        run = f"b{b}-i{ms}-p{p}{TAG}"
+    for b, ms in runs:
+        run = f"b{b}-i{ms}{TAG}"
 
         if lignes_du_run(run) > 0:
             print(f"[{run}] déjà présent dans {PERF}, on passe")
@@ -96,7 +99,6 @@ def main() -> None:
             "RUN_ID": run,
             "BATCH_SIZE": str(b),
             "INTERVAL_MS": str(ms),
-            "PARALLELISM": str(p),
         }
         # Si le Consumer tourne, sbt demande "Create a new server? y/n" : répondre y (Entrée)
         subprocess.run(
@@ -116,8 +118,10 @@ def main() -> None:
         etat = "OK" if ecrites >= ATTENDU else f"INCOMPLET ({ecrites}/{N})"
         print(f"[{run}] {etat} : {ecrites} image(s) écrite(s)")
 
+        # Pas de purge de dest/ pendant le sweep : sous Windows, supprimer un fichier
+        # pendant que Spark liste le dossier fait planter le Consumer (AccessDeniedException).
+        # Les images déjà traitées sont ignorées grâce au checkpoint.
         time.sleep(5)        # laisser le Consumer terminer son dernier micro-batch
-        purger_dest(run)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ Le **Producer** simule une source de données réelle en déposant des fichiers 
 Simule une source de données réelle en copiant des fichiers, un batch à la fois, dans le répertoire surveillé (`dest/`).
 
 - Découvre les fichiers source avec `sc.binaryFiles` (fonctionne pour tout type de fichier).
-- Copie les fichiers en parallèle via `sc.parallelize(...).foreachPartition`.
+- Copie les fichiers un par un (copie .tmp puis renommage), par paquets de `batch.size` toutes les `interval.ms`.
 - Utilise `FileUtil.copy` de Hadoop — la même couche I/O que Spark lui-même.
 - Entièrement basé sur Spark, aucun outil externe nécessaire.
 - Paramètres configurables : `batchSize`, `interval`, `recursive` (optionnel), `loop` (optionnel).

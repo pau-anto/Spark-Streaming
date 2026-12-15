@@ -1,13 +1,14 @@
 # ======================================================================
 # VISUALISATION TEMPS RÉEL — Streamlit, version 2 (nouveau front)
 #   Mêmes données que spark_app-2.py :
-#     output/predictions/ (parquet), output/stats/ (parquet),
+#     output/predictions/ (parquet),
 #     output/train/ (parquet, phase 1) et output/perf.csv
 #   Seule l'apparence change : thème prune / orange de la soutenance,
 #   cartes KPI, graphiques Altair.
 #   lancement depuis la racine du repo :  streamlit run viz/spark_app_v2.py
 # ======================================================================
 
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,11 @@ import streamlit as st
 # ----------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent.parent
 PRED_DIR = ROOT / "output" / "predictions"
-STATS_DIR = ROOT / "output" / "stats"
+DEST_DIR = ROOT / "dest"            # dossier surveillé par le Consumer
+SOLO = "solo__"                     # préfixe des images envoyées depuis Streamlit
+REF_SOLO_MS = 190                   # médiane mesurée le 14/12 (sweep, batch.size = 1)
+REFRESH_S = 2                       # rafraîchissement du tableau de bord (s)
+BLOC = 100                          # médiane du temps total par bloc de 100 images
 TRAIN_DIR = ROOT / "output" / "train"
 PERF_CSV = ROOT / "output" / "perf.csv"
 MODEL = ROOT / "ml-service" / "model" / "model.onnx"
@@ -40,7 +45,8 @@ ENCRE = "#2A1A28"
 GRIS = "#7A6A77"
 COULEURS_CLASSES = {"lys": PRUNE, "tulipes": ORANGE}
 
-st.set_page_config(page_title="Classification temps réel", page_icon="🌷", layout="wide")
+st.set_page_config(page_title="Classification temps réel", page_icon="🌷", layout="wide",
+                   initial_sidebar_state="collapsed")
 
 st.markdown(
     f"""
@@ -50,9 +56,7 @@ st.markdown(
     .stApp {{ background: #FFFFFF; }}
     header[data-testid="stHeader"] {{ background: transparent; }}
     .block-container {{ padding-top: 1.2rem; max-width: 1400px; }}
-    section[data-testid="stSidebar"] {{ background: {PRUNE}; }}
-    section[data-testid="stSidebar"] * {{ color: #F7EEF4 !important; }}
-    section[data-testid="stSidebar"] code {{ background: rgba(255,255,255,0.12) !important; }}
+    section[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {{ display: none; }}
     h2, h3 {{ font-family: 'Fraunces', serif !important; color: {PRUNE} !important; }}
 
     .hero {{ background: {PRUNE}; border-radius: 18px; padding: 26px 32px; color: #fff;
@@ -89,6 +93,11 @@ st.markdown(
                    font-weight: 600; margin-right: 6px; }}
     .carte.ko {{ background: #FFF1EC; border-color: #F6C3B2; }}
     .muted {{ color: {GRIS}; font-size: 0.85rem; }}
+    div[data-testid="stButton"] button[kind="primary"] {{ background: {ORANGE}; border-color: {ORANGE};
+                 color: #fff; font-weight: 600; border-radius: 10px; }}
+    div[data-testid="stButton"] button[kind="primary"]:hover {{ background: {PRUNE}; border-color: {PRUNE}; }}
+    .tag-solo {{ display: inline-block; border-radius: 10px; padding: 2px 14px; color: #fff;
+                 font-size: 1.6rem; }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -125,8 +134,8 @@ def lire_parquet(path: Path, columns=None) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def charger_predictions(_sig) -> pd.DataFrame:
-    if _sig is None:
+def charger_predictions(sig) -> pd.DataFrame:
+    if sig is None:
         return pd.DataFrame()
     df = lire_parquet(PRED_DIR)
     if df.empty:
@@ -138,27 +147,15 @@ def charger_predictions(_sig) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def charger_stats(_sig) -> pd.DataFrame:
-    if _sig is None:
-        return pd.DataFrame()
-    df = lire_parquet(STATS_DIR)
-    if df.empty:
-        return df
-    for c in ["debut_fenetre", "fin_fenetre"]:
-        df[c] = en_heure_locale(df[c])
-    return df.sort_values(["debut_fenetre", "predicted_label"]).reset_index(drop=True)
-
-
-@st.cache_data(show_spinner=False)
-def charger_train(_sig) -> pd.DataFrame:
-    if _sig is None:
+def charger_train(sig) -> pd.DataFrame:
+    if sig is None:
         return pd.DataFrame()
     return lire_parquet(TRAIN_DIR, columns=["label"])
 
 
 @st.cache_data(show_spinner=False)
-def charger_perf(_sig) -> pd.DataFrame:
-    if _sig is None:
+def charger_perf(sig) -> pd.DataFrame:
+    if sig is None:
         return pd.DataFrame()
     try:
         df = pd.read_csv(PERF_CSV, sep=";")
@@ -170,8 +167,13 @@ def charger_perf(_sig) -> pd.DataFrame:
     df["heure_ecriture"] = pd.to_datetime(df["heure_ecriture"])
     df["temps_total_ms"] = df["temps_recuperation_ms"] + df["temps_ecriture_ms"]
     df = df.sort_values("heure_production").reset_index(drop=True)
-    gap = df["heure_production"].diff().dt.total_seconds()
-    df["test"] = (gap.isna() | (gap > PAUSE_TEST)).cumsum()
+    # images envoyées depuis Streamlit (« Tester une image ») : mises à part,
+    # pour ne pas fausser les chiffres du run affiché
+    df["solo"] = df["image"].astype(str).str.startswith(SOLO)
+    run = df[~df["solo"]]
+    gap = run["heure_production"].diff().dt.total_seconds()
+    df["test"] = 0
+    df.loc[run.index, "test"] = (gap.isna() | (gap > PAUSE_TEST)).cumsum()
     return df
 
 
@@ -196,16 +198,6 @@ def theme_graphique(chart, hauteur=280):
 ECHELLE_CLASSES = alt.Scale(domain=CLASSES, range=[COULEURS_CLASSES[c] for c in CLASSES])
 
 
-# ----------------------------------------------------------------------
-# 3. Barre latérale
-# ----------------------------------------------------------------------
-st.sidebar.markdown("## Réglages")
-refresh_s = st.sidebar.slider("Rafraîchissement (s)", 1, 10, 2)
-bloc = st.sidebar.radio("Médiane par bloc de", [1, 10, 100], index=2, horizontal=True)
-st.sidebar.markdown("---")
-st.sidebar.caption(f"Prédictions : `{PRED_DIR.relative_to(ROOT)}/`")
-st.sidebar.caption(f"Stats fenêtrées : `{STATS_DIR.relative_to(ROOT)}/`")
-st.sidebar.caption(f"Perf : `{PERF_CSV.relative_to(ROOT)}`")
 
 
 # ----------------------------------------------------------------------
@@ -234,21 +226,29 @@ def bloc_phase1():
 
 
 # ----------------------------------------------------------------------
-# 5. Tableau de bord rafraîchi toutes les refresh_s secondes
+# 5. Tableau de bord rafraîchi toutes les REFRESH_S secondes
 # ----------------------------------------------------------------------
-@st.fragment(run_every=refresh_s)
-def tableau_de_bord():
-    preds = charger_predictions(signature_dossier(PRED_DIR))
+def donnees_run():
+    """Prédictions et perf du run, sans les images envoyées depuis « Tester une image »."""
+    preds_all = charger_predictions(signature_dossier(PRED_DIR))
     perf = charger_perf(signature_fichier(PERF_CSV))
-    stats = charger_stats(signature_dossier(STATS_DIR))
+    preds = preds_all[~preds_all["image"].astype(str).str.startswith(SOLO)] if not preds_all.empty else preds_all
+    perf_run = perf[~perf["solo"]] if not perf.empty else perf
+    perf_test = perf_run[perf_run["test"] == perf_run["test"].max()] if not perf_run.empty else perf_run
+    return preds_all, preds, perf_test
+
+
+@st.fragment(run_every=REFRESH_S)
+def haut_de_page():
+    preds_all, preds, perf_test = donnees_run()
 
     # --- Bandeau ------------------------------------------------------
-    if preds.empty:
+    if preds_all.empty:
         statut = '<span class="pill idle">En attente</span>'
     else:
-        age = (datetime.now() - preds["recup_time"].max()).total_seconds()
+        age = (datetime.now() - preds_all["recup_time"].max()).total_seconds()
         statut = ('<span class="pill live"><span class="dot"></span>En direct</span>' if age < 15
-                  else f'<span class="pill idle">Dernière image {preds["recup_time"].max():%H:%M:%S}</span>')
+                  else f'<span class="pill idle">Dernière image {preds_all["recup_time"].max():%H:%M:%S}</span>')
     st.markdown(
         f"""<div class="hero"><div>
               <h1>Lys ou tulipe ? Classification en temps réel</h1>
@@ -263,8 +263,6 @@ def tableau_de_bord():
         st.info("En attente des premières prédictions dans output/predictions/ … "
                 "(consumer lancé en mode predict ?)")
         return
-
-    perf_test = perf[perf["test"] == perf["test"].max()] if not perf.empty else perf
 
     # --- KPIs ---------------------------------------------------------
     n = len(preds)
@@ -288,6 +286,14 @@ def tableau_de_bord():
         + "</div>",
         unsafe_allow_html=True,
     )
+
+
+
+@st.fragment(run_every=REFRESH_S)
+def bas_de_page():
+    _, preds, perf_test = donnees_run()
+    if preds.empty:
+        return
 
     # --- Flux des dernières images (cartes) ---------------------------
     dernieres = preds.sort_values(["recup_time", "production_time"], ascending=False).head(8)
@@ -315,7 +321,7 @@ def tableau_de_bord():
             courbe["n"] = range(1, len(courbe) + 1)
             base = alt.Chart(courbe).encode(
                 x=alt.X("t:Q", title="Temps écoulé (s)"),
-                y=alt.Y("n:Q", title="Images écrites"),
+                y=alt.Y("n:Q", title="Images écrites", stack=None),
             )
             chart = (base.mark_area(color=PRUNE, opacity=0.12)
                      + base.mark_line(color=PRUNE, strokeWidth=2.5))
@@ -346,52 +352,6 @@ def tableau_de_bord():
         st.altair_chart(theme_graphique(carres + textes, 260), width="stretch")
         st.caption("Prune = bonnes prédictions, orange = erreurs")
 
-    # --- Fenêtres de 30 s ----------------------------------------------
-    st.markdown("### Fenêtres de 30 s (Structured Streaming, watermark 10 s)")
-    if stats.empty:
-        st.caption("Pas encore de fenêtre fermée dans output/stats/ "
-                   "(une fenêtre n'est écrite qu'une fois le watermark de 10 s dépassé).")
-    else:
-        stats = stats.assign(Fenêtre=stats["debut_fenetre"].dt.strftime("%H:%M:%S"))
-        s1, s2 = st.columns(2, gap="large")
-        with s1:
-            barres = alt.Chart(stats).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
-                x=alt.X("Fenêtre:N", title="Début de fenêtre", axis=alt.Axis(labelAngle=-40)),
-                y=alt.Y("sum(nb_images):Q", title="Images"),
-                color=alt.Color("predicted_label:N", title="Classe prédite", scale=ECHELLE_CLASSES),
-                xOffset="predicted_label:N",
-                tooltip=["Fenêtre", "predicted_label", "nb_images"],
-            )
-            st.altair_chart(theme_graphique(barres, 260), width="stretch")
-        with s2:
-            par_fenetre = (
-                stats.assign(bonnes=stats["accuracy"] * stats["nb_images"])
-                .groupby("Fenêtre", as_index=False)[["bonnes", "nb_images"]].sum()
-            )
-            par_fenetre["Accuracy"] = par_fenetre["bonnes"] / par_fenetre["nb_images"]
-            base = alt.Chart(par_fenetre).encode(
-                x=alt.X("Fenêtre:N", title="Début de fenêtre", axis=alt.Axis(labelAngle=-40)),
-                y=alt.Y("Accuracy:Q", title="Accuracy",
-                        scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%")),
-                tooltip=["Fenêtre", alt.Tooltip("Accuracy:Q", format=".1%"), "nb_images"],
-            )
-            ligne = base.mark_line(color=VERT, strokeWidth=2.5) + base.mark_point(
-                color=VERT, filled=True, size=60)
-            st.altair_chart(theme_graphique(ligne, 260), width="stretch")
-        with st.expander("Détail des fenêtres"):
-            st.dataframe(
-                stats[["Fenêtre", "predicted_label", "nb_images", "accuracy", "proba_moyenne"]]
-                .rename(columns={"predicted_label": "Classe prédite", "nb_images": "Images",
-                                 "accuracy": "Précision", "proba_moyenne": "Confiance moy."}),
-                hide_index=True, width="stretch",
-                column_config={
-                    "Précision": st.column_config.NumberColumn(format="%.2f"),
-                    "Confiance moy.": st.column_config.NumberColumn(format="%.2f"),
-                },
-            )
-            st.caption("« Précision » = part de bonnes prédictions parmi les images "
-                       "prédites dans cette classe.")
-
     # --- Horodatage par image ------------------------------------------
     st.markdown("### Horodatage par image")
     if perf_test.empty:
@@ -416,11 +376,11 @@ def tableau_de_bord():
     with t2:
         par_bloc = (
             perf_test.sort_values("heure_ecriture").reset_index(drop=True)
-            .assign(Bloc=lambda d: d.index // bloc + 1)
+            .assign(Bloc=lambda d: d.index // BLOC + 1)
             .groupby("Bloc", as_index=False)["temps_total_ms"].median()
         )
         base = alt.Chart(par_bloc).encode(
-            x=alt.X("Bloc:Q", title=f"Bloc de {bloc} image(s)", axis=alt.Axis(format="d", tickMinStep=1)),
+            x=alt.X("Bloc:Q", title=f"Bloc de {BLOC} images", axis=alt.Axis(format="d", tickMinStep=1)),
             y=alt.Y("temps_total_ms:Q", title="Médiane (ms)"),
             tooltip=["Bloc", alt.Tooltip("temps_total_ms:Q", format=".0f")],
         )
@@ -434,4 +394,122 @@ def tableau_de_bord():
         )
 
 
-tableau_de_bord()
+# ----------------------------------------------------------------------
+# 6. Tester une image (déposée par l'utilisateur)
+#    Streamlit joue le rôle du Producer pour UNE image : il l'écrit dans
+#    dest/ (fichier .tmp puis renommage, comme le Producer). C'est le Consumer
+#    qui la détecte, la prédit et écrit sa ligne dans perf.csv : Streamlit
+#    ne fait que lire le résultat. On retrouve ainsi les ~190 ms mesurées.
+#    Le vrai label choisi est mis dans le nom du fichier, comme pour le
+#    Producer (solo__lys_<horodatage>.jpg) : le Consumer le lit au même endroit.
+# ----------------------------------------------------------------------
+def deposer_image(contenu: bytes, extension: str, label: str) -> str:
+    nom = f"{SOLO}{label}_{int(time.time() * 1000)}{extension}"
+    DEST_DIR.mkdir(exist_ok=True)
+    tmp = DEST_DIR / f".{nom}.tmp"                   # fichier caché : ignoré par Spark
+    tmp.write_bytes(contenu)                         # date de modification = heure de dépôt
+    tmp.replace(DEST_DIR / nom)                      # renommage atomique : jamais lu à moitié écrit
+    return nom
+
+
+def attendre_resultat(nom: str, timeout_s: float = 15.0):
+    fin = time.time() + timeout_s
+    while time.time() < fin:
+        try:
+            perf = pd.read_csv(PERF_CSV, sep=";")
+            ligne = perf[perf["image"] == nom]
+            if not ligne.empty:
+                return ligne.iloc[-1]
+        except Exception:
+            pass                                     # perf.csv absent ou en cours d'écriture
+        time.sleep(0.3)
+    return None
+
+
+@st.fragment
+def tester_une_image():
+    st.markdown("### Tester une image")
+    st.caption("Déposez une image de lys ou de tulipe : Streamlit l'écrit dans dest/, comme le Producer. "
+               "Le Consumer (en mode predict) la détecte, la prédit et écrit ses temps dans perf.csv.")
+    if "tests_solo" not in st.session_state:
+        st.session_state.tests_solo = []
+
+    f1, f2 = st.columns([3, 2], gap="large")
+    with f1:
+        fichier = st.file_uploader("Image (.jpg, .jpeg ou .png)", type=["jpg", "jpeg", "png"])
+    with f2:
+        vrai = st.radio("Vrai label (pour savoir si la prédiction est juste)",
+                        ["lys", "tulipes", "je ne sais pas"], horizontal=True)
+        envoyer = st.button("Envoyer l'image au Consumer", type="primary", disabled=fichier is None)
+
+    if envoyer and fichier is not None:
+        contenu = fichier.getvalue()
+        extension = Path(fichier.name).suffix.lower()
+        label = vrai if vrai != "je ne sais pas" else "inconnu"
+        nom = deposer_image(contenu, extension, label)
+        with st.spinner(f"{nom} déposée dans dest/ … en attente du Consumer"):
+            ligne = attendre_resultat(nom)
+        if ligne is None:
+            st.warning("Pas de résultat après 15 s : le Consumer tourne-t-il en mode predict ? "
+                       "(une image illisible est aussi ignorée par le Consumer)")
+        else:
+            preds = lire_parquet(PRED_DIR)
+            pred = preds[preds["image_path"].astype(str).str.endswith(nom)] if not preds.empty else preds
+            p = pred.iloc[-1] if not pred.empty else None
+            detection = int(ligne["temps_recuperation_ms"])
+            traitement = int(ligne["temps_ecriture_ms"])
+            st.session_state.tests_solo.append({
+                "Image": fichier.name,
+                "contenu": contenu,
+                "Vrai": label,
+                "Prédit": p["predicted_label"] if p is not None else "?",
+                "Confiance": float(p["probability"]) if p is not None else None,
+                "Vrai Label": (bool(p["correct"]) if label != "inconnu" else None) if p is not None else None,
+                "Détection (ms)": detection,
+                "Traitement (ms)": traitement,
+                "Total (ms)": detection + traitement,
+            })
+
+    tests = st.session_state.tests_solo
+    if not tests:
+        st.caption(f"Référence : {REF_SOLO_MS} ms par image seule (médiane mesurée le 14/12).")
+        return
+
+    r = tests[-1]
+    c1, c2 = st.columns([1, 4], gap="large")
+    with c1:
+        st.image(r["contenu"], width=170)
+        st.caption(r["Image"])
+    with c2:
+        couleur = COULEURS_CLASSES.get(r["Prédit"], GRIS)
+        if r["Vrai Label"] is None:
+            verdict = "vrai label non indiqué"
+        else:
+            verdict = "✓ juste" if r["Vrai Label"] else f"✗ vrai : {r['Vrai']}"
+        confiance = f"{r['Confiance']:.0%}" if r["Confiance"] is not None else "—"
+        st.markdown(
+            '<div class="kpis" style="grid-template-columns: repeat(4, 1fr)">'
+            + kpi("Prédiction", f'<span class="tag-solo" style="background:{couleur}">{r["Prédit"]}</span>',
+                  f"confiance {confiance} · {verdict}")
+            + kpi("Détection", f"{r['Détection (ms)']}", "ms, dépôt → récupération par Spark")
+            + kpi("Traitement", f"{r['Traitement (ms)']}", "ms, features + ONNX + écriture")
+            + kpi("Total", f"{r['Total (ms)']}", f"ms · référence {REF_SOLO_MS} ms", "accent")
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        if len(tests) >= 2:
+            totaux = pd.Series([t["Total (ms)"] for t in tests])
+            st.markdown(f"**{len(tests)} images testées : médiane {totaux.median():.0f} ms** "
+                        f"(référence {REF_SOLO_MS} ms)")
+    if len(tests) >= 2:
+        with st.expander("Toutes les images testées"):
+            st.dataframe(
+                pd.DataFrame(tests).drop(columns=["contenu", "Vrai Label"]).iloc[::-1],
+                hide_index=True, width="stretch",
+                column_config={"Confiance": st.column_config.NumberColumn(format="%.2f")},
+            )
+
+
+haut_de_page()
+tester_une_image()
+bas_de_page()

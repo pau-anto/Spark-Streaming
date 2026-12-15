@@ -1,7 +1,7 @@
 # ======================================================================
 # TABLEAU DE L'ÉTUDE DE CHARGE ET COMBINAISON OPTIMALE
 #   Lit output/perf.csv (écrit par le Consumer), regroupe par run
-#   (identifiant b<batch>-i<interval>-p<parallelisme>[-m<max.files>][-cd]) et calcule :
+#   (identifiant b<batch>-i<interval>[-p<ancien parallélisme>][-m<max.files>][-cd]) et calcule :
 #     - flux nominal / flux réel envoyé / débit réellement écoulé
 #     - latence médiane et p95 (production -> écriture)
 #     - dérive : médiane du dernier bloc / médiane du premier bloc
@@ -18,7 +18,7 @@ CSV = "output/perf.csv"
 SORTIE = "output/tableau_optimal.csv"
 BLOC = 100            # taille d'un bloc pour la médiane (dérive)
 SEUIL_DERIVE = 1.5    # au-delà, la config est jugée instable
-RUN_REGEX = r"^b(\d+)-i(\d+)-p(\d+)(?:-m(\d+))?(-cd)?$"
+RUN_REGEX = r"^b(\d+)-i(\d+)(?:-p(\d+))?(?:-m(\d+))?(-cd)?$"   # -p : anciens runs
 
 # ----------------------------------------------------------------------
 # 1. Lecture : uniquement les images produites avec un identifiant de run
@@ -57,10 +57,9 @@ res = df.groupby("run").apply(resume, include_groups=False)
 p = res.index.to_series().str.extract(RUN_REGEX)
 res.insert(0, "batch", p[0].astype(int).values)
 res.insert(1, "interval_ms", p[1].astype(int).values)
-res.insert(2, "parallelisme", p[2].astype(int).values)
-res.insert(3, "max_files", p[3].fillna("5").astype(int).values)
-res.insert(4, "clean_source", p[4].notna().values)
-res.insert(5, "flux_nominal_img_s", res["batch"] / (res["interval_ms"] / 1000))
+res.insert(2, "max_files", p[3].fillna("5").astype(int).values)
+res.insert(3, "clean_source", p[4].notna().values)
+res.insert(4, "flux_nominal_img_s", res["batch"] / (res["interval_ms"] / 1000))
 res["stable"] = (res["derive"] < SEUIL_DERIVE) & (res["debit_img_s"] >= 0.9 * res["flux_reel_img_s"])
 
 # ----------------------------------------------------------------------
@@ -92,7 +91,6 @@ else:
     print(f"\nCombinaison retenue : {stables.index[0]}")
     print(f"  batch.size            = {int(best['batch'])}")
     print(f"  interval.ms           = {int(best['interval_ms'])}")
-    print(f"  parallelism           = {int(best['parallelisme'])}")
     print(f"  max.files.per.trigger = {int(best['max_files'])} (Consumer)")
     print(f"  cleanSource           = {'delete' if best['clean_source'] else 'off'} (Consumer)")
     print(f"  flux {best['flux_nominal_img_s']:.2f} img/s | débit {best['debit_img_s']:.2f} img/s"
